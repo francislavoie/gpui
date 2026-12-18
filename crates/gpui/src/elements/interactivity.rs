@@ -2625,6 +2625,18 @@ impl Interactivity {
             let hitbox_id = hitbox.id;
             let current_view = window.current_view();
 
+            // This frame paints the hover style from the hitbox, but layout
+            // (and so the text color children inherit) reads it from
+            // `hover_state`, which mouse moves keep in step. The hit test also
+            // changes without a move, for example when a scroll or a layout
+            // change moves the element under a still pointer. Bring the state
+            // to what was painted, so the next frame lays out the same.
+            let hovered = hitbox_id.is_hovered(window);
+            if hovered != hover_state.borrow().element {
+                hover_state.borrow_mut().element = hovered;
+                window.defer(cx, move |_, cx| cx.notify(current_view));
+            }
+
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
@@ -2644,6 +2656,15 @@ impl Interactivity {
                     .and_then(|element| element.hover_state.as_ref())
                     .cloned();
                 let current_view = window.current_view();
+
+                // As for the element's own hover above.
+                if let Some(hover_state) = &hover_state {
+                    let group_hovered = group_hitbox_id.is_hovered(window);
+                    if hover_state.borrow().group != group_hovered {
+                        hover_state.borrow_mut().group = group_hovered;
+                        window.defer(cx, move |_, cx| cx.notify(current_view));
+                    }
+                }
 
                 window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
                     let group_hovered = group_hitbox_id.is_hovered(window);
@@ -4297,6 +4318,84 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    /// A 20px square whose hover style widens it to 40px. Width, like the
+    /// text color children inherit, comes from layout, which reads the
+    /// stored hover state rather than this frame's hit test.
+    struct HoverLaidOutTestView {
+        left: Pixels,
+        width: Rc<Cell<Pixels>>,
+    }
+
+    impl Render for HoverLaidOutTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let width = self.width.clone();
+            div().relative().size_full().child(
+                div()
+                    .id("hover-laid-out")
+                    .absolute()
+                    .left(self.left)
+                    .top_0()
+                    .size(px(20.))
+                    .hover(|style| style.w(px(40.)))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| width.set(bounds.size.width),
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn laid_out_hover_styles_follow_the_hit_test_without_a_mouse_move(cx: &mut TestAppContext) {
+        let width = Rc::new(Cell::new(px(0.)));
+        let window = cx.add_window({
+            let width = width.clone();
+            // Clear of the origin, where the test window reports the
+            // pointer before any move.
+            move |_, _| HoverLaidOutTestView {
+                left: px(50.),
+                width,
+            }
+        });
+        let any = AnyWindowHandle::from(window);
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(any, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+            cx.run_until_parked();
+        };
+        draw(cx);
+        assert_eq!(width.get(), px(20.));
+        cx.update_window(any, |_, window, cx| {
+            window.simulate_mouse_move(crate::point(px(60.), px(10.)), cx)
+        })
+        .unwrap();
+        draw(cx);
+        assert_eq!(width.get(), px(40.), "hovered");
+
+        // The element moves out from under the still pointer, and back.
+        window
+            .update(cx, |view, _, cx| {
+                view.left = px(200.);
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx);
+        draw(cx);
+        assert_eq!(width.get(), px(20.), "moved out from under the pointer");
+        window
+            .update(cx, |view, _, cx| {
+                view.left = px(50.);
+                cx.notify();
+            })
+            .unwrap();
+        draw(cx);
+        draw(cx);
+        assert_eq!(width.get(), px(40.), "back under the pointer");
     }
 
     struct HoverListenerLayoutTestView {
